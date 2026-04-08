@@ -173,6 +173,23 @@ class MegatronPolicyWorker(AbstractPolicyWorker, ColocatablePolicyInterface):
         else:
             return f"{self.__class__.__qualname__}"
 
+    @staticmethod
+    def configure_worker(
+        num_gpus: int | float, bundle_indices: Optional[tuple[int, list[int]]] = None
+    ) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
+        """Preserve the scheduler's GPU request for this Megatron worker.
+
+        The worker group scheduler already assigns one actor per placement-group
+        bundle. In true colocated policy+generation mode that request is
+        fractional so a Megatron rank can share its bundle's physical GPU with
+        the colocated generation worker. In non-colocated mode the incoming
+        request is already a full GPU.
+        """
+        resources = {"num_gpus": num_gpus}
+        env_vars: dict[str, str] = {}
+        init_kwargs: dict[str, Any] = {}
+        return resources, env_vars, init_kwargs
+
     def __init__(
         self,
         config: PolicyConfig,
@@ -190,6 +207,26 @@ class MegatronPolicyWorker(AbstractPolicyWorker, ColocatablePolicyInterface):
         apply_transformer_engine_patch()
 
         self.cfg = config
+
+        try:
+            print(
+                "[MegatronPolicyWorker startup] "
+                f"pid={os.getpid()} "
+                f"host={ray._private.services.get_node_ip_address()} "
+                f"ray_gpu_ids={ray.get_gpu_ids()} "
+                f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')} "
+                f"RANK={os.environ.get('RANK')} "
+                f"LOCAL_RANK={os.environ.get('LOCAL_RANK')} "
+                f"WORLD_SIZE={os.environ.get('WORLD_SIZE')} "
+                f"tp={config['megatron_cfg']['tensor_model_parallel_size']} "
+                f"pp={config['megatron_cfg']['pipeline_model_parallel_size']}",
+                flush=True,
+            )
+        except Exception as e:
+            print(
+                f"[MegatronPolicyWorker startup] failed to report worker mapping: {e}",
+                flush=True,
+            )
 
         # Set rank for non-collocated to check which ranks to broadcast from
         self.rank = get_rank_safe()

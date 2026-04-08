@@ -38,12 +38,27 @@ def nvml_context() -> Generator[None, None, None]:
 
 
 def device_id_to_physical_device_id(device_id: int) -> int:
-    """Convert a logical device ID to a physical device ID considering CUDA_VISIBLE_DEVICES."""
+    """Convert a CUDA device ID to a physical device ID considering CUDA visibility.
+
+    Most callers pass a logical index into `CUDA_VISIBLE_DEVICES`, but some colocated
+    worker setups pin the runtime directly to a physical GPU id while still leaving
+    `CUDA_VISIBLE_DEVICES` populated. Handle both forms.
+    """
     if "CUDA_VISIBLE_DEVICES" in os.environ:
         device_ids = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
         try:
-            physical_device_id = int(device_ids[device_id])
-            return physical_device_id
+            physical_device_ids = [int(device) for device in device_ids if device]
+
+            if device_id < len(physical_device_ids):
+                return physical_device_ids[device_id]
+
+            if device_id in physical_device_ids:
+                return device_id
+
+            raise RuntimeError(
+                f"Device id {device_id} is neither a logical index nor a visible physical "
+                f"device in CUDA_VISIBLE_DEVICES={os.environ['CUDA_VISIBLE_DEVICES']}."
+            )
         except ValueError:
             raise RuntimeError(
                 f"Failed to convert logical device ID {device_id} to physical device ID. Available devices are: {device_ids}."

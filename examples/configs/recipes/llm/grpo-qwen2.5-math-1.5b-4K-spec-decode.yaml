@@ -1,0 +1,12 @@
+defaults: grpo-qwen2.5-math-1.5b-4K.yaml
+policy:
+  generation:
+    vllm_cfg:
+      async_engine: true
+    vllm_kwargs:
+      attention_backend: FLASH_ATTN
+      speculative_config:
+        method: draft_model
+        model: Qwen/Qwen2.5-0.5B-Instruct
+        num_speculative_tokens: 4
+        draft_tensor_parallel_size: 1

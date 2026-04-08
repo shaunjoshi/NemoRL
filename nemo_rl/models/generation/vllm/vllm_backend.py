@@ -38,6 +38,13 @@ except ImportError:
 
 
 class VllmInternalWorkerExtension:
+    def _maybe_patch_spec_decode_timing(self) -> None:
+        from nemo_rl.models.generation.vllm.spec_decode_timing import (
+            patch_vllm_spec_decode_timing,
+        )
+
+        patch_vllm_spec_decode_timing()
+
     def init_collective(
         self,
         rank_prefix: int,
@@ -62,7 +69,48 @@ class VllmInternalWorkerExtension:
         """Retrieve the UUID of the current CUDA device."""
         from nemo_rl.utils.nvml import get_device_uuid
 
+        self._maybe_patch_spec_decode_timing()
         return get_device_uuid(self.device.index)
+
+    def get_spec_decode_step_timing_metrics(self) -> dict[str, float]:
+        self._maybe_patch_spec_decode_timing()
+        from nemo_rl.models.generation.vllm.spec_decode_timing import (
+            get_spec_decode_step_timing_metrics,
+        )
+
+        return get_spec_decode_step_timing_metrics()
+
+    def clear_spec_decode_step_timing_metrics(self) -> bool:
+        from nemo_rl.models.generation.vllm.spec_decode_timing import (
+            clear_spec_decode_step_timing_metrics,
+        )
+
+        clear_spec_decode_step_timing_metrics()
+        return True
+
+    def clear_turboquant_state(self) -> bool:
+        """Drop cached TurboQuant per-layer state.
+
+        TurboQuant stores per-layer helper tensors directly on the attention
+        modules. Those tensors are not part of the model's registered weights
+        or buffers, so sleep/wake and refit flows can leave stale device state
+        behind. Clearing them forces a clean re-init on the next KV-cache
+        update.
+        """
+        model_runner = getattr(self, "model_runner", None)
+        model = getattr(model_runner, "model", None)
+        if model is None:
+            return False
+
+        for module in model.modules():
+            if hasattr(module, "_tq_k_state"):
+                delattr(module, "_tq_k_state")
+            if hasattr(module, "_tq_v_state"):
+                delattr(module, "_tq_v_state")
+
+        gc.collect()
+        torch.cuda.empty_cache()
+        return True
 
     def get_zmq_address(self):
         """Get the ZMQ address for the current device."""

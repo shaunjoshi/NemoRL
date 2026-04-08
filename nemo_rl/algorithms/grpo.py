@@ -39,10 +39,10 @@ from nemo_rl.algorithms.reward_functions import (
 )
 from nemo_rl.algorithms.utils import (
     calculate_baseline_and_std_per_prompt,
-    compute_spec_decode_token_acceptance_metrics,
     log_generation_metrics_to_wandb,
     print_performance_metrics,
     set_seed,
+    summarize_spec_decode_token_acceptance,
 )
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import rl_collate_fn
@@ -1860,34 +1860,12 @@ def grpo_train(
                 f"  • Mean Generation Length: {metrics_logging_data['mean_gen_tokens_per_sample']:.4f}",
                 flush=True,
             )
-            step_token_acceptance_metrics = (
-                compute_spec_decode_token_acceptance_metrics(
-                    metrics.get("generation_logger_metrics", {})
-                )
+            _, spec_decode_status_lines = summarize_spec_decode_token_acceptance(
+                metrics.get("generation_logger_metrics", {}),
+                rate_label="Token Acceptance Rate",
             )
-            accepted_counter_found = (
-                step_token_acceptance_metrics.get(
-                    "spec_decode_accepted_counter_found", 1.0
-                )
-                > 0.5
-            )
-            proposed_draft_tokens = step_token_acceptance_metrics.get(
-                "proposed_draft_tokens", 0.0
-            )
-            if "token_acceptance_rate" in step_token_acceptance_metrics:
-                print(
-                    "  • Token Acceptance Rate: "
-                    f"{step_token_acceptance_metrics['token_acceptance_rate']:.4f} "
-                    f"({step_token_acceptance_metrics['accepted_draft_tokens']:.0f}/"
-                    f"{step_token_acceptance_metrics['proposed_draft_tokens']:.0f})",
-                    flush=True,
-                )
-            elif proposed_draft_tokens > 0 and not accepted_counter_found:
-                print(
-                    "  • Token Acceptance Rate: "
-                    f"N/A (accepted counter unavailable, proposed={proposed_draft_tokens:.0f})",
-                    flush=True,
-                )
+            for line in spec_decode_status_lines:
+                print(line, flush=True)
 
             print("\n⏱️  Timing:", flush=True)
             # Display total time first, separately
@@ -2862,32 +2840,12 @@ def async_grpo_train(
             print(f"  • Avg Reward: {np.mean(rewards.numpy()):.4f}")
             print(f"  • Buffer Size: {buffer_size_current}")
             print(f"  • Avg Trajectory Age: {avg_trajectory_age:.2f} steps")
-            step_token_acceptance_metrics = (
-                compute_spec_decode_token_acceptance_metrics(
-                    metrics.get("generation_logger_metrics", {})
-                )
+            _, spec_decode_status_lines = summarize_spec_decode_token_acceptance(
+                metrics.get("generation_logger_metrics", {}),
+                rate_label="Token Acceptance Rate",
             )
-            accepted_counter_found = (
-                step_token_acceptance_metrics.get(
-                    "spec_decode_accepted_counter_found", 1.0
-                )
-                > 0.5
-            )
-            proposed_draft_tokens = step_token_acceptance_metrics.get(
-                "proposed_draft_tokens", 0.0
-            )
-            if "token_acceptance_rate" in step_token_acceptance_metrics:
-                print(
-                    "  • Token Acceptance Rate: "
-                    f"{step_token_acceptance_metrics['token_acceptance_rate']:.4f} "
-                    f"({step_token_acceptance_metrics['accepted_draft_tokens']:.0f}/"
-                    f"{step_token_acceptance_metrics['proposed_draft_tokens']:.0f})"
-                )
-            elif proposed_draft_tokens > 0 and not accepted_counter_found:
-                print(
-                    "  • Token Acceptance Rate: "
-                    f"N/A (accepted counter unavailable, proposed={proposed_draft_tokens:.0f})"
-                )
+            for line in spec_decode_status_lines:
+                print(line)
 
             print("\n⏱️  Timing:")
             total_time = timing_metrics.get("total_step_time", 0)

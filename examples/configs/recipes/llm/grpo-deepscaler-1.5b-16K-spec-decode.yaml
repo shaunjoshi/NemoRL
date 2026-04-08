@@ -1,0 +1,27 @@
+defaults: grpo-deepscaler-1.5b-16K.yaml
+grpo:
+  seed: 123
+  max_num_steps: 200
+checkpointing:
+  checkpoint_dir: results/grpo-deepscaler-1.5b-16K-spec-decode-seed123
+policy:
+  generation:
+    max_new_tokens: 16384
+    vllm_cfg:
+      gpu_memory_utilization: 0.85
+      max_model_len: 16384
+      async_engine: true
+      enable_vllm_metrics_logger: true
+      vllm_metrics_logger_interval: 0.5
+    vllm_kwargs:
+      speculative_config:
+        method: draft_model
+        model: Qwen/Qwen2.5-0.5B-Instruct
+        num_speculative_tokens: 5
+        draft_tensor_parallel_size: 1
+data:
+  max_input_seq_length: 1024
+logger:
+  log_dir: logs/grpo-deepscaler-1.5b-16K-spec-decode-seed123
+  wandb_enabled: false
+  tensorboard_enabled: true

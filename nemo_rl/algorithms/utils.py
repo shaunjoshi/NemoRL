@@ -456,6 +456,104 @@ def compute_spec_decode_token_acceptance_metrics(
     return token_acceptance_metrics
 
 
+def _collect_spec_decode_counter_names(counter_metadata: Any) -> list[str]:
+    names: set[str] = set()
+    if not isinstance(counter_metadata, dict):
+        return []
+
+    for value in counter_metadata.values():
+        if isinstance(value, str):
+            if value:
+                names.add(value)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, str) and item:
+                    names.add(item)
+
+    return sorted(names)
+
+
+def summarize_spec_decode_token_acceptance(
+    generation_logger_metrics: dict[str, Any],
+    *,
+    rate_label: str = "Spec Decode Token Acceptance Rate",
+) -> tuple[dict[str, float], list[str]]:
+    """Build human-readable speculative decoding acceptance status lines."""
+    token_acceptance_metrics = compute_spec_decode_token_acceptance_metrics(
+        generation_logger_metrics
+    )
+    accepted_counter_names = _collect_spec_decode_counter_names(
+        generation_logger_metrics.get("spec_decode_accepted_counter_name", {})
+    )
+    proposed_counter_names = _collect_spec_decode_counter_names(
+        generation_logger_metrics.get("spec_decode_proposed_counter_name", {})
+    )
+    candidate_counter_names = _collect_spec_decode_counter_names(
+        generation_logger_metrics.get("spec_decode_counter_candidates_seen", {})
+    )
+
+    lines = []
+    if proposed_counter_names:
+        accepted_display = accepted_counter_names or ["<missing>"]
+        lines.append(
+            "  • Spec Decode Counter Selection: "
+            f"accepted={accepted_display}, proposed={proposed_counter_names}"
+        )
+    elif candidate_counter_names:
+        lines.append(
+            "  • Spec Decode Counter Candidates: "
+            f"{candidate_counter_names}"
+        )
+
+    accepted_counter_found = (
+        token_acceptance_metrics.get("spec_decode_accepted_counter_found", 0.0) > 0.5
+    )
+    proposed_counter_found = (
+        token_acceptance_metrics.get("spec_decode_proposed_counter_found", 0.0) > 0.5
+    )
+    accepted_draft_tokens = token_acceptance_metrics.get("accepted_draft_tokens", 0.0)
+    proposed_draft_tokens = token_acceptance_metrics.get("proposed_draft_tokens", 0.0)
+
+    if "token_acceptance_rate" in token_acceptance_metrics:
+        lines.append(
+            f"  • {rate_label}: "
+            f"{token_acceptance_metrics['token_acceptance_rate']:.4f} "
+            f"({accepted_draft_tokens:.0f}/{proposed_draft_tokens:.0f})"
+        )
+        return token_acceptance_metrics, lines
+
+    if proposed_draft_tokens > 0 and not accepted_counter_found:
+        lines.append(
+            f"  • {rate_label}: "
+            f"N/A (accepted counter unavailable, proposed={proposed_draft_tokens:.0f})"
+        )
+        return token_acceptance_metrics, lines
+
+    spec_decode_metrics_seen = (
+        isinstance(generation_logger_metrics.get("spec_decode_accepted_tokens"), dict)
+        or isinstance(generation_logger_metrics.get("spec_decode_proposed_tokens"), dict)
+        or bool(accepted_counter_names)
+        or bool(proposed_counter_names)
+        or bool(candidate_counter_names)
+    )
+    if spec_decode_metrics_seen:
+        details = []
+        if proposed_counter_found or proposed_counter_names:
+            details.append(f"proposed={proposed_draft_tokens:.0f}")
+        if accepted_counter_found or accepted_counter_names:
+            details.append(f"accepted={accepted_draft_tokens:.0f}")
+
+        if proposed_counter_found and not accepted_counter_found:
+            reason = "accepted-token counter missing during logger sampling"
+        else:
+            reason = "no matched speculative-decoding counter deltas found"
+
+        detail_suffix = f"; {', '.join(details)}" if details else ""
+        lines.append(f"  • {rate_label}: unavailable ({reason}{detail_suffix})")
+
+    return token_acceptance_metrics, lines
+
+
 def print_performance_metrics(
     train_results: dict[str, float],
     metrics: dict[str, Any],
@@ -635,56 +733,69 @@ def print_performance_metrics(
                     "Num Pending Samples",
                     None,
                 )
-        accepted_counter_name_by_worker = vllm_logger_metrics.get(
-            "spec_decode_accepted_counter_name", {}
+        token_acceptance_metrics, spec_decode_status_lines = (
+            summarize_spec_decode_token_acceptance(vllm_logger_metrics)
         )
-        proposed_counter_name_by_worker = vllm_logger_metrics.get(
-            "spec_decode_proposed_counter_name", {}
-        )
-        if isinstance(proposed_counter_name_by_worker, dict):
-            proposed_counter_names = sorted(
-                {
-                    value
-                    for value in proposed_counter_name_by_worker.values()
-                    if isinstance(value, str) and value
-                }
-            )
-            accepted_counter_names = []
-            if isinstance(accepted_counter_name_by_worker, dict):
-                accepted_counter_names = sorted(
-                    {
-                        value
-                        for value in accepted_counter_name_by_worker.values()
-                        if isinstance(value, str) and value
-                    }
-                )
-            if proposed_counter_names:
-                accepted_display = accepted_counter_names or ["<missing>"]
-                print(
-                    "  • Spec Decode Counter Selection: "
-                    f"accepted={accepted_display}, proposed={proposed_counter_names}"
-                )
-        token_acceptance_metrics = compute_spec_decode_token_acceptance_metrics(
-            vllm_logger_metrics
-        )
-        accepted_counter_found = (
-            token_acceptance_metrics.get("spec_decode_accepted_counter_found", 1.0) > 0.5
-        )
-        proposed_draft_tokens = token_acceptance_metrics.get("proposed_draft_tokens", 0.0)
-        if "token_acceptance_rate" in token_acceptance_metrics:
-            accepted_draft_tokens = token_acceptance_metrics["accepted_draft_tokens"]
-            token_acceptance_rate = token_acceptance_metrics["token_acceptance_rate"]
-            print(
-                "  • Spec Decode Token Acceptance Rate: "
-                f"{token_acceptance_rate:.4f} "
-                f"({accepted_draft_tokens:.0f}/{proposed_draft_tokens:.0f})"
-            )
-        elif proposed_draft_tokens > 0 and not accepted_counter_found:
-            print(
-                "  • Spec Decode Token Acceptance Rate: "
-                f"N/A (accepted counter unavailable, proposed={proposed_draft_tokens:.0f})"
-            )
+        for line in spec_decode_status_lines:
+            print(line)
         performance_metrics.update(token_acceptance_metrics)
+
+    def summarize_generation_time_breakdown(
+        generation_logger_metrics: dict[str, Any],
+        generation_time: float,
+    ) -> dict[str, float] | None:
+        verifier_by_worker = generation_logger_metrics.get(
+            "spec_decode_verifier_time_seconds"
+        )
+        draft_by_worker = generation_logger_metrics.get("spec_decode_draft_time_seconds")
+        if not isinstance(verifier_by_worker, dict) or not isinstance(
+            draft_by_worker, dict
+        ):
+            return None
+
+        worker_indices = sorted(set(verifier_by_worker) | set(draft_by_worker))
+        if not worker_indices:
+            return None
+
+        def total_worker_time(worker_idx: int) -> float:
+            return float(verifier_by_worker.get(worker_idx, 0.0)) + float(
+                draft_by_worker.get(worker_idx, 0.0)
+            )
+
+        critical_worker_idx = max(worker_indices, key=total_worker_time)
+        verifier_time = float(verifier_by_worker.get(critical_worker_idx, 0.0))
+        draft_time = float(draft_by_worker.get(critical_worker_idx, 0.0))
+        if verifier_time <= 0.0 and draft_time <= 0.0:
+            return None
+
+        unattributed_time = max(generation_time - verifier_time - draft_time, 0.0)
+        worker_count = float(len(worker_indices))
+        verifier_mean = (
+            sum(float(verifier_by_worker.get(worker_idx, 0.0)) for worker_idx in worker_indices)
+            / worker_count
+        )
+        draft_mean = (
+            sum(float(draft_by_worker.get(worker_idx, 0.0)) for worker_idx in worker_indices)
+            / worker_count
+        )
+
+        return {
+            "generation_breakdown_worker_idx": float(critical_worker_idx),
+            "generation_verifier_time": verifier_time,
+            "generation_draft_time": draft_time,
+            "generation_unattributed_time": unattributed_time,
+            "generation_verifier_ratio": verifier_time / generation_time
+            if generation_time > 0
+            else 0.0,
+            "generation_draft_ratio": draft_time / generation_time
+            if generation_time > 0
+            else 0.0,
+            "generation_unattributed_ratio": unattributed_time / generation_time
+            if generation_time > 0
+            else 0.0,
+            "generation_verifier_time_mean": verifier_mean,
+            "generation_draft_time_mean": draft_mean,
+        }
 
     # =====================================================
     # Throughputs
@@ -709,6 +820,41 @@ def print_performance_metrics(
             + timing_metrics["policy_and_reference_logprobs"]
             + timing_metrics["policy_training"]
         )
+
+    generation_breakdown = summarize_generation_time_breakdown(
+        generation_logger_metrics, generation_time
+    )
+    if generation_breakdown is not None:
+        timing_metrics["generation_verifier"] = generation_breakdown[
+            "generation_verifier_time"
+        ]
+        timing_metrics["generation_draft"] = generation_breakdown[
+            "generation_draft_time"
+        ]
+        timing_metrics["generation_unattributed"] = generation_breakdown[
+            "generation_unattributed_time"
+        ]
+        print("  • Spec Decode Generation Breakdown:")
+        print(
+            "    - Critical Generation Worker: "
+            f"{int(generation_breakdown['generation_breakdown_worker_idx'])}"
+        )
+        print(
+            "    - Verifier: "
+            f"{generation_breakdown['generation_verifier_time']:.2f}s "
+            f"({100 * generation_breakdown['generation_verifier_ratio']:.1f}% of generation)"
+        )
+        print(
+            "    - Draft: "
+            f"{generation_breakdown['generation_draft_time']:.2f}s "
+            f"({100 * generation_breakdown['generation_draft_ratio']:.1f}% of generation)"
+        )
+        print(
+            "    - Unattributed: "
+            f"{generation_breakdown['generation_unattributed_time']:.2f}s "
+            f"({100 * generation_breakdown['generation_unattributed_ratio']:.1f}% of generation)"
+        )
+        performance_metrics.update(generation_breakdown)
 
     num_nodes = master_config["cluster"]["num_nodes"]
     gpus_per_node = master_config["cluster"]["gpus_per_node"]

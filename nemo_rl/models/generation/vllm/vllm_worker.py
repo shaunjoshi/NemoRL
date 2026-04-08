@@ -14,6 +14,7 @@
 
 import copy
 import gc
+import inspect
 import os
 import sys
 from importlib.util import find_spec
@@ -39,6 +40,72 @@ from nemo_rl.utils.nsys import wrap_with_nvtx_name
 
 # Use a base class to share some functions to avoid code duplication.
 class BaseVllmGenerationWorker:
+    @staticmethod
+    def _get_sleep_level() -> int:
+        """Return the configured vLLM sleep level for colocated idle periods."""
+        sleep_level = int(os.environ.get("NRL_VLLM_SLEEP_LEVEL", "1"))
+        if sleep_level not in (1, 2):
+            raise ValueError(
+                f"NRL_VLLM_SLEEP_LEVEL must be 1 or 2, got {sleep_level}"
+            )
+        return sleep_level
+
+    @staticmethod
+    def _sanitize_compilation_config(llm_kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Drop unsupported compilation_config fields before calling into vLLM.
+
+        vLLM's accepted CompilationConfig fields can differ across versions. When
+        NeMo passes a config dict containing fields unknown to the installed
+        vLLM, some versions crash with StopIteration while building the config.
+        """
+        compilation_config = llm_kwargs.get("compilation_config")
+        if not isinstance(compilation_config, dict):
+            return llm_kwargs
+
+        try:
+            from vllm.config import CompilationConfig
+        except Exception:
+            return llm_kwargs
+
+        valid_field_names = None
+        pydantic_fields = getattr(CompilationConfig, "__pydantic_fields__", None)
+        if isinstance(pydantic_fields, dict) and pydantic_fields:
+            valid_field_names = set(pydantic_fields.keys())
+        else:
+            try:
+                signature_params = inspect.signature(CompilationConfig).parameters
+                inferred_fields = {
+                    name
+                    for name, param in signature_params.items()
+                    if param.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    )
+                }
+                if inferred_fields and not inferred_fields.issubset({"args", "kwargs"}):
+                    valid_field_names = inferred_fields
+            except (TypeError, ValueError):
+                pass
+
+        if valid_field_names is None:
+            return llm_kwargs
+
+        dropped_fields = sorted(set(compilation_config.keys()) - valid_field_names)
+        if dropped_fields:
+            print(
+                "⚠️[vLLM Init] Ignoring unsupported compilation_config "
+                f"fields: {dropped_fields}",
+            )
+
+        llm_kwargs = dict(llm_kwargs)
+        llm_kwargs["compilation_config"] = {
+            key: value
+            for key, value in compilation_config.items()
+            if key in valid_field_names
+        }
+        return llm_kwargs
+
     def __repr__(self) -> str:
         """Customizes the actor's prefix in the Ray logs.
 
@@ -290,11 +357,46 @@ class BaseVllmGenerationWorker:
             with open(file_to_patch, "w") as f:
                 f.write(content)
 
+        def _patch_vllm_draft_model_merge_toks_kernel():
+            """Patch vLLM draft-model speculative decoding Triton kernel.
+
+            vLLM 0.15.1 passes target_toks_size to the Triton kernel as a Python
+            int, but the kernel calls `.to(tl.int32)` on it for the last program.
+            That raises `'int' object has no attribute 'to'` during the first
+            speculative decoding step. Newer vLLM versions removed this codepath;
+            this is a minimal backport for the older runtime.
+            """
+            try:
+                file_to_patch = _get_vllm_file("v1/spec_decode/draft_model.py")
+            except RuntimeError as e:
+                logger.warning(
+                    "Skipping vLLM draft-model Triton patch: %s",
+                    e,
+                )
+                return
+
+            with open(file_to_patch, "r") as f:
+                content = f.read()
+
+            old_line = "        next_start_loc = target_toks_size.to(tl.int32)\n"
+            new_line = "        next_start_loc = tl.full((), target_toks_size, tl.int32)\n"
+
+            if new_line in content or old_line not in content:
+                return
+
+            content = content.replace(old_line, new_line)
+
+            with open(file_to_patch, "w") as f:
+                f.write(content)
+
         _patch_vllm_init_workers_ray()
         logger.info("Successfully patched vllm _init_workers_ray.")
 
         _patch_vllm_vit_flash_attn_backend()
         logger.info("Successfully patched vllm vit flash attention backend.")
+
+        _patch_vllm_draft_model_merge_toks_kernel()
+        logger.info("Successfully patched vllm draft-model Triton kernel.")
 
         try:
             import vllm
@@ -502,6 +604,7 @@ class VllmGenerationWorker(BaseVllmGenerationWorker):
     def _create_engine(self, llm_kwargs: dict[str, Any]) -> None:
         import vllm
 
+        llm_kwargs = self._sanitize_compilation_config(llm_kwargs)
         self.llm = vllm.LLM(**llm_kwargs)
 
     def post_init(self):
@@ -826,7 +929,7 @@ class VllmGenerationWorker(BaseVllmGenerationWorker):
 
         # Reset the prefix cache to ensure that prefix cache is not reused after weights are updated
         self.llm.llm_engine.reset_prefix_cache()
-        self.llm.sleep(level=1)
+        self.llm.sleep(level=self._get_sleep_level())
 
         gc.collect()
         torch.cuda.empty_cache()
@@ -849,6 +952,8 @@ class VllmGenerationWorker(BaseVllmGenerationWorker):
             wake_up_args["tags"] = tags
 
         self.llm.wake_up(**wake_up_args)
+        if self.cfg.get("vllm_kwargs", {}).get("kv_cache_dtype") == "turboquant":
+            self.llm.collective_rpc("clear_turboquant_state", args=tuple())
 
     def shutdown(self) -> bool:
         """Clean up vLLM resources."""

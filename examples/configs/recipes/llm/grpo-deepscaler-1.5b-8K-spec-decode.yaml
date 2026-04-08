@@ -1,0 +1,13 @@
+defaults: grpo-deepscaler-1.5b-8K.yaml
+policy:
+  generation:
+    vllm_cfg:
+      async_engine: true
+      load_format: auto
+    vllm_kwargs:
+      attention_backend: FLASH_ATTN
+      speculative_config:
+        method: draft_model
+        model: Qwen/Qwen2.5-0.5B-Instruct
+        num_speculative_tokens: 4
+        draft_tensor_parallel_size: 1

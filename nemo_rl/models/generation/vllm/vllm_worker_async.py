@@ -33,6 +33,10 @@ from nemo_rl.models.generation.interfaces import (
     GenerationOutputSpec,
     verify_right_padding,
 )
+from nemo_rl.models.generation.vllm.spec_decode_timing import (
+    clear_spec_decode_step_timing_metrics,
+    patch_vllm_spec_decode_timing,
+)
 from nemo_rl.models.generation.vllm.utils import format_prompt_for_vllm_generation
 from nemo_rl.models.generation.vllm.vllm_worker import BaseVllmGenerationWorker
 
@@ -204,6 +208,7 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
                     **compilation_config
                 )
 
+        patch_vllm_spec_decode_timing()
         self.llm_async_engine_args = AsyncEngineArgs(**llm_kwargs)
         self.stat_loggers = (
             [PrometheusStatLogger]
@@ -438,7 +443,7 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
             return {}
 
         with self._vllm_metrics_lock:
-            metric = {
+            return {
                 "inflight_batch_sizes": copy.deepcopy(self.inflight_batch_sizes),
                 "num_pending_samples": copy.deepcopy(self.num_pending_samples),
                 "kv_cache_usage_perc": copy.deepcopy(self.kv_cache_usage_perc),
@@ -455,12 +460,55 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
                     self._spec_decode_counter_candidates_seen
                 ),
             }
+
+    async def get_vllm_logger_metrics_async(self) -> dict[str, Any]:
+        metric = self.get_vllm_logger_metrics()
+        assert self.llm is not None, (
+            "Attempting to collect vLLM logger metrics with either an uninitialized vLLM or non-model-owner"
+        )
+
+        result_or_coro = await self.llm.collective_rpc(
+            "get_spec_decode_step_timing_metrics",
+            args=tuple(),
+        )
+        if asyncio.iscoroutine(result_or_coro):
+            worker_metrics = await result_or_coro
+        else:
+            worker_metrics = result_or_coro
+
+        verifier_by_rank: dict[int, float] = {}
+        draft_by_rank: dict[int, float] = {}
+        for rank_idx, worker_metric in enumerate(worker_metrics):
+            if not isinstance(worker_metric, dict):
+                continue
+            verifier_time = worker_metric.get("spec_decode_verifier_time_seconds")
+            if isinstance(verifier_time, (int, float)):
+                verifier_by_rank[rank_idx] = float(verifier_time)
+            draft_time = worker_metric.get("spec_decode_draft_time_seconds")
+            if isinstance(draft_time, (int, float)):
+                draft_by_rank[rank_idx] = float(draft_time)
+
+        if verifier_by_rank or draft_by_rank:
+            internal_worker_indices = sorted(set(verifier_by_rank) | set(draft_by_rank))
+            critical_internal_worker_idx = max(
+                internal_worker_indices,
+                key=lambda worker_idx: float(verifier_by_rank.get(worker_idx, 0.0))
+                + float(draft_by_rank.get(worker_idx, 0.0)),
+            )
+            metric["spec_decode_verifier_time_seconds"] = float(
+                verifier_by_rank.get(critical_internal_worker_idx, 0.0)
+            )
+            metric["spec_decode_draft_time_seconds"] = float(
+                draft_by_rank.get(critical_internal_worker_idx, 0.0)
+            )
+
         return metric
 
     def clear_vllm_logger_metrics(self) -> None:
         if not self.cfg["vllm_cfg"].get("enable_vllm_metrics_logger", False):
             return
 
+        clear_spec_decode_step_timing_metrics()
         with self._vllm_metrics_lock:
             self.inflight_batch_sizes = []
             self.num_pending_samples = []
@@ -468,6 +516,16 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
             self.generation_tokens = []
             self.spec_decode_accepted_tokens = []
             self.spec_decode_proposed_tokens = []
+
+    async def clear_vllm_logger_metrics_async(self) -> None:
+        self.clear_vllm_logger_metrics()
+        assert self.llm is not None, (
+            "Attempting to clear vLLM logger metrics with either an uninitialized vLLM or non-model-owner"
+        )
+        await self.llm.collective_rpc(
+            "clear_spec_decode_step_timing_metrics",
+            args=tuple(),
+        )
 
     async def post_init_async(self):
         self.vllm_device_ids = await self.report_device_id_async()
@@ -1284,7 +1342,7 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
 
         # Reset the prefix cache to ensure that prefix cache is not reused after weights are updated
         await self.llm.reset_prefix_cache()
-        await self.llm.sleep(level=1)
+        await self.llm.sleep(level=self._get_sleep_level())
 
         gc.collect()
         torch.cuda.empty_cache()
@@ -1307,6 +1365,8 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
             wake_up_args["tags"] = tags
 
         await self.llm.wake_up(**wake_up_args)
+        if self.cfg.get("vllm_kwargs", {}).get("kv_cache_dtype") == "turboquant":
+            await self.llm.collective_rpc("clear_turboquant_state", args=tuple())
 
     async def shutdown(self) -> bool:
         """Clean up vLLM resources."""

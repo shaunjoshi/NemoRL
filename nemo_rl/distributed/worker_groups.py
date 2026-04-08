@@ -164,6 +164,17 @@ class RayWorkerBuilder:
             Returns:
                 A Ray actor reference to the created worker
             """
+            worker_name = extra_options.get("name", self.ray_actor_class_fqn)
+            print(
+                "[IsolatedWorkerInitializer] "
+                f"pid={os.getpid()} "
+                f"worker={worker_name} "
+                f"class={self.ray_actor_class_fqn} "
+                f"bundle_index={placement_group_bundle_index} "
+                f"requested_num_gpus={num_gpus} "
+                f"bundle_indices={bundle_indices}",
+                flush=True,
+            )
             # Set up worker arguments and resources
             module_name, class_name = self.ray_actor_class_fqn.rsplit(".", 1)
             module = importlib.import_module(module_name)
@@ -204,8 +215,24 @@ class RayWorkerBuilder:
                 placement_group_capture_child_tasks=True,
             )
             options["num_gpus"] = num_gpus
+            runtime_env_vars = options.get("runtime_env", {}).get("env_vars", {})
+            print(
+                "[IsolatedWorkerInitializer] "
+                f"creating actor worker={worker_name} "
+                f"final_num_gpus={num_gpus} "
+                f"rank={runtime_env_vars.get('RANK')} "
+                f"local_rank={runtime_env_vars.get('LOCAL_RANK')} "
+                f"world_size={runtime_env_vars.get('WORLD_SIZE')} "
+                f"master={runtime_env_vars.get('MASTER_ADDR')}:{runtime_env_vars.get('MASTER_PORT')}",
+                flush=True,
+            )
             worker = worker_class.options(**options).remote(
                 *self.init_args, **worker_kwargs
+            )
+            print(
+                "[IsolatedWorkerInitializer] "
+                f"actor handle created worker={worker_name}",
+                flush=True,
             )
             return worker
 
@@ -498,6 +525,9 @@ class RayWorkerGroup:
                     }
                 )
                 # Remove Ray-specific environment variables, let the worker itself set them.
+                # Also drop the driver's CUDA visibility so Ray can inject the correct
+                # per-actor GPU mapping instead of inheriting the container-wide value.
+                worker_env_vars.pop("CUDA_VISIBLE_DEVICES", None)
                 worker_env_vars.pop("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", None)
                 worker_env_vars.pop("RAY_CLIENT_MODE", None)
                 worker_env_vars.pop("RAY_JOB_ID", None)
@@ -537,6 +567,18 @@ class RayWorkerGroup:
                 extra_options = {"runtime_env": runtime_env, "name": name}
 
                 # start worker creation asynchronously
+                print(
+                    "[RayWorkerGroup] scheduling worker "
+                    f"name={name} "
+                    f"group_idx={group_idx} "
+                    f"global_rank={global_rank} "
+                    f"pg_idx={pg_idx} "
+                    f"bundle_idx={bundle_idx} "
+                    f"local_rank={local_rank} "
+                    f"requested_num_gpus={num_gpus} "
+                    f"bundle_indices={worker_bundle_indices}",
+                    flush=True,
+                )
                 worker_future, initializer = remote_worker_builder.create_worker_async(
                     placement_group=pg,
                     placement_group_bundle_index=bundle_idx,
@@ -586,7 +628,17 @@ class RayWorkerGroup:
                 )
 
                 # Update progress bar for each ready worker
-                for _ in ready_refs:
+                for ready_ref in ready_refs:
+                    ready_idx = worker_refs.index(ready_ref)
+                    ready_info = worker_info[ready_idx]
+                    print(
+                        "[RayWorkerGroup] worker future ready "
+                        f"name={ready_info['name']} "
+                        f"global_rank={ready_info['global_rank']} "
+                        f"node_idx={ready_info['node_idx']} "
+                        f"local_rank={ready_info['local_rank']}",
+                        flush=True,
+                    )
                     pbar.update(1)
 
         # Get all worker results
@@ -604,6 +656,14 @@ class RayWorkerGroup:
 
             # Get the corresponding metadata
             info = worker_info[idx]
+            print(
+                "[RayWorkerGroup] worker initialized "
+                f"name={info['name']} "
+                f"global_rank={info['global_rank']} "
+                f"node_idx={info['node_idx']} "
+                f"local_rank={info['local_rank']}",
+                flush=True,
+            )
             self._worker_metadata.append(
                 {
                     "node_idx": info["node_idx"],

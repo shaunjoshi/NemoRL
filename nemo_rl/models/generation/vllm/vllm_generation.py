@@ -826,12 +826,17 @@ class VllmGeneration(GenerationInterface):
         if not self.cfg["vllm_cfg"].get("async_engine", False):
             return {}
 
+        method_name = (
+            "get_vllm_logger_metrics_async"
+            if self.cfg["vllm_cfg"]["async_engine"]
+            else "get_vllm_logger_metrics"
+        )
         futures: list[ray.ObjectRef] = []
         dp_indices: list[int] = []
         for dp_idx in range(self.worker_group.dp_size):
             worker_idx = self.worker_group.get_dp_leader_worker_idx(dp_idx)
             future = self.worker_group.run_single_worker_single_data(
-                "get_vllm_logger_metrics",
+                method_name,
                 worker_idx=worker_idx,
             )
             futures.append(future)
@@ -843,6 +848,8 @@ class VllmGeneration(GenerationInterface):
             "num_pending_samples": {},  # dp_idx -> list[int]
             "kv_cache_usage_perc": {},  # dp_idx -> list[float]
             "generation_tokens": {},  # dp_idx -> list[int]
+            "spec_decode_verifier_time_seconds": {},  # dp_idx -> float
+            "spec_decode_draft_time_seconds": {},  # dp_idx -> float
             "spec_decode_accepted_tokens": {},  # dp_idx -> list[int]
             "spec_decode_proposed_tokens": {},  # dp_idx -> list[int]
             "spec_decode_accepted_counter_name": {},  # dp_idx -> str
@@ -867,6 +874,20 @@ class VllmGeneration(GenerationInterface):
             generation_tokens = stats.get("generation_tokens")
             if generation_tokens:
                 vllm_logger_metrics["generation_tokens"][dp_idx] = generation_tokens
+            spec_decode_verifier_time_seconds = stats.get(
+                "spec_decode_verifier_time_seconds"
+            )
+            if isinstance(spec_decode_verifier_time_seconds, (int, float)):
+                vllm_logger_metrics["spec_decode_verifier_time_seconds"][dp_idx] = (
+                    float(spec_decode_verifier_time_seconds)
+                )
+            spec_decode_draft_time_seconds = stats.get(
+                "spec_decode_draft_time_seconds"
+            )
+            if isinstance(spec_decode_draft_time_seconds, (int, float)):
+                vllm_logger_metrics["spec_decode_draft_time_seconds"][dp_idx] = float(
+                    spec_decode_draft_time_seconds
+                )
             spec_decode_accepted_tokens = stats.get("spec_decode_accepted_tokens")
             if spec_decode_accepted_tokens:
                 vllm_logger_metrics["spec_decode_accepted_tokens"][dp_idx] = (
@@ -906,8 +927,13 @@ class VllmGeneration(GenerationInterface):
             return
         if not self.cfg["vllm_cfg"].get("async_engine", False):
             return
+        method_name = (
+            "clear_vllm_logger_metrics_async"
+            if self.cfg["vllm_cfg"]["async_engine"]
+            else "clear_vllm_logger_metrics"
+        )
         futures = self.worker_group.run_all_workers_single_data(
-            "clear_vllm_logger_metrics",
+            method_name,
             run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
         )
         ray.get(futures)
