@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import gc
 import traceback
 from typing import Any
 
@@ -86,30 +85,6 @@ class VllmInternalWorkerExtension:
         )
 
         clear_spec_decode_step_timing_metrics()
-        return True
-
-    def clear_turboquant_state(self) -> bool:
-        """Drop cached TurboQuant per-layer state.
-
-        TurboQuant stores per-layer helper tensors directly on the attention
-        modules. Those tensors are not part of the model's registered weights
-        or buffers, so sleep/wake and refit flows can leave stale device state
-        behind. Clearing them forces a clean re-init on the next KV-cache
-        update.
-        """
-        model_runner = getattr(self, "model_runner", None)
-        model = getattr(model_runner, "model", None)
-        if model is None:
-            return False
-
-        for module in model.modules():
-            if hasattr(module, "_tq_k_state"):
-                delattr(module, "_tq_k_state")
-            if hasattr(module, "_tq_v_state"):
-                delattr(module, "_tq_v_state")
-
-        gc.collect()
-        torch.cuda.empty_cache()
         return True
 
     def get_zmq_address(self):

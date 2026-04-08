@@ -58,88 +58,6 @@ PathLike = Union[str, "os.PathLike[Any]"]
 
 
 class Policy(ColocatablePolicyInterface, GenerationInterface):
-    def _get_tied_worker_bundle_indices(
-        self, cluster: RayVirtualCluster, tp_size: int, pp_size: int, cp_size: int
-    ) -> list[tuple[int, list[int]]]:
-        """Calculate bundle indices for model-parallel policy workers."""
-        placement_groups = cluster.get_placement_groups()
-
-        if not placement_groups:
-            raise ValueError("No placement groups available in the cluster")
-
-        model_parallel_size = tp_size * pp_size * cp_size
-
-        if len(placement_groups) == 1:
-            unified_pg = placement_groups[0]
-
-            def get_node_bundles(pg) -> dict[str, list[int]]:
-                try:
-                    pg_table = ray.util.placement_group_table(pg)
-                    bundle_to_node = pg_table["bundles_to_node_id"]
-                except Exception as e:
-                    raise RuntimeError(
-                        "Failed to retrieve bundle/node mapping from placement group"
-                    ) from e
-
-                node_bundles: dict[str, list[int]] = defaultdict(list)
-                for bundle_idx, node_id in bundle_to_node.items():
-                    node_bundles[node_id].append(bundle_idx)
-                for bundles in node_bundles.values():
-                    bundles.sort()
-                return dict(node_bundles)
-
-            pg_table = ray.util.placement_group_table(unified_pg)
-            bundle_to_node = pg_table["bundles_to_node_id"]
-            node_bundles = get_node_bundles(unified_pg)
-
-            if not node_bundles:
-                raise ValueError("Placement group contains no bundles")
-
-            counts = [len(bundles) for bundles in node_bundles.values()]
-            assert len(set(counts)) == 1, (
-                "All nodes must have identical bundle counts"
-            )
-
-            total = sum(counts)
-            num_groups = total // model_parallel_size
-            if num_groups == 0:
-                raise ValueError(
-                    "Unable to allocate any worker groups with the available resources."
-                )
-
-            sorted_nodes = sorted(node_bundles)
-            node_idx = {node_id: idx for idx, node_id in enumerate(sorted_nodes)}
-
-            flat_bundle_indices: list[int] = []
-            for node_id in sorted_nodes:
-                flat_bundle_indices.extend(node_bundles[node_id])
-
-            tied_groups: list[tuple[int, list[int]]] = []
-            for i in range(num_groups):
-                bundle_slice = flat_bundle_indices[
-                    i * model_parallel_size : (i + 1) * model_parallel_size
-                ]
-                first_node = bundle_to_node[bundle_slice[0]]
-                tied_groups.append((node_idx[first_node], bundle_slice))
-        else:
-            tied_groups = []
-            for pg_idx, pg in enumerate(placement_groups):
-                if pg.bundle_count == 0:
-                    continue
-
-                num_groups_in_pg = pg.bundle_count // model_parallel_size
-                for group_idx in range(num_groups_in_pg):
-                    start_idx = group_idx * model_parallel_size
-                    end_idx = start_idx + model_parallel_size
-                    tied_groups.append((pg_idx, list(range(start_idx, end_idx))))
-
-        if not tied_groups:
-            raise ValueError(
-                "Unable to allocate any worker groups with the available resources."
-            )
-
-        return tied_groups
-
     def __init__(
         self,
         cluster: RayVirtualCluster,
@@ -282,11 +200,15 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             pre_init_communication_queue=pre_init_queue,
         )
 
-        model_parallel_size = tp_size * pp_size * cp_size
-        if model_parallel_size > 1:
-            tied_groups = self._get_tied_worker_bundle_indices(
-                cluster, tp_size, pp_size, cp_size
-            )
+        if cluster._sorted_bundle_indices is not None:
+            # The cluster has initialized a unified placemenet group across nodes
+            # In this case, we need to create workers based on sorted bundle indices
+            group_size = cluster.num_gpus_per_node
+            tied_groups = [
+                (i // group_size, [bundle_idx])
+                for i, bundle_idx in enumerate(cluster._sorted_bundle_indices)
+            ]
+
             self.worker_group = RayWorkerGroup(
                 cluster,
                 worker_builder,
@@ -295,6 +217,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars or {},
             )
+
         else:
             self.worker_group = RayWorkerGroup(
                 cluster,

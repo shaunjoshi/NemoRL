@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import os
-import shutil
 import time
 import warnings
 from typing import Any, Optional, TypeVar
@@ -76,69 +75,6 @@ from nemo_rl.models.policy.utils import (
 )
 
 TokenizerType = TypeVar("TokenizerType", bound=PreTrainedTokenizerBase)
-
-
-def normalize_local_rank_for_single_visible_gpu() -> None:
-    """Force LOCAL_RANK=0 when CUDA visibility is already narrowed to one GPU.
-
-    Ray commonly assigns one physical GPU per actor by setting CUDA_VISIBLE_DEVICES
-    to a single entry. In that setup, Megatron-Bridge must use local device 0 even
-    if the actor inherited a nonzero LOCAL_RANK from placement metadata.
-    """
-    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if not cuda_visible_devices:
-        return
-
-    visible_devices = [device for device in cuda_visible_devices.split(",") if device]
-    if len(visible_devices) == 1 and os.environ.get("LOCAL_RANK") != "0":
-        os.environ["LOCAL_RANK"] = "0"
-
-
-def pin_cuda_device_from_environment() -> None:
-    """Bind the current process to the CUDA device implied by its environment.
-
-    Ray typically narrows `CUDA_VISIBLE_DEVICES` for each actor, but reused worker
-    processes can already have a live CUDA runtime that still sees the full node.
-    In that case we must translate the env-selected physical device back into an
-    explicit `torch.cuda.set_device(...)` call before any NCCL collectives run.
-    """
-    if not torch.cuda.is_available():
-        return
-
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    device_count = torch.cuda.device_count()
-    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
-    visible_devices = (
-        [device.strip() for device in cuda_visible_devices.split(",") if device.strip()]
-        if cuda_visible_devices
-        else []
-    )
-
-    if visible_devices and local_rank >= len(visible_devices):
-        raise RuntimeError(
-            f"LOCAL_RANK={local_rank} exceeds CUDA_VISIBLE_DEVICES={cuda_visible_devices}"
-        )
-
-    if visible_devices and device_count != len(visible_devices):
-        target_device = int(visible_devices[local_rank])
-    else:
-        target_device = local_rank
-
-    if target_device >= device_count:
-        raise RuntimeError(
-            f"Cannot select CUDA device {target_device} with device_count={device_count} "
-            f"(CUDA_VISIBLE_DEVICES={cuda_visible_devices}, LOCAL_RANK={local_rank})"
-        )
-
-    torch.cuda.set_device(target_device)
-    print(
-        "[setup_distributed] "
-        f"bound cuda device={target_device} "
-        f"device_count={device_count} "
-        f"CUDA_VISIBLE_DEVICES={cuda_visible_devices} "
-        f"LOCAL_RANK={os.environ.get('LOCAL_RANK')}",
-        flush=True,
-    )
 
 
 def destroy_parallel_state():
@@ -245,8 +181,6 @@ def setup_distributed() -> None:
     # Disable dynamo autotune_local_cache to avoid crash when there's already a cache
     # with different order of node_bundles
     configure_dynamo_cache()
-    normalize_local_rank_for_single_visible_gpu()
-    pin_cuda_device_from_environment()
     # Ensure clean slate before import
     destroy_parallel_state()
     # Need to initialize the process group before calling into Megatron-Bridge, otherwise Megatron-Bridge will try to set an incorrect device
@@ -322,25 +256,8 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
         hf_model_subdir = f"model_{hf_model_subdir.replace('/', '_')}"
 
     pretrained_path = f"{get_megatron_checkpoint_dir()}/{hf_model_subdir}"
-    pretrained_iter_dir = os.path.join(pretrained_path, "iter_0000000")
-    pretrained_run_config = os.path.join(pretrained_iter_dir, "run_config.yaml")
-    pretrained_dcp_metadata = os.path.join(pretrained_iter_dir, ".metadata")
-    pretrained_metadata = os.path.join(pretrained_iter_dir, "metadata.json")
-    pretrained_local_train_state = os.path.join(pretrained_iter_dir, "train_state.pt")
-    pretrained_global_train_state = os.path.join(
-        pretrained_path, "latest_train_state.pt"
-    )
-    pretrained_tracker = os.path.join(
-        pretrained_path, "latest_checkpointed_iteration.txt"
-    )
-    pt_checkpoint_exists = (
-        os.path.exists(pretrained_iter_dir)
-        and os.path.exists(pretrained_run_config)
-        and os.path.exists(pretrained_dcp_metadata)
-        and os.path.exists(pretrained_metadata)
-        and os.path.exists(pretrained_local_train_state)
-        and os.path.exists(pretrained_global_train_state)
-        and os.path.exists(pretrained_tracker)
+    pt_checkpoint_exists = os.path.exists(pretrained_path) and os.path.exists(
+        os.path.join(pretrained_path, "iter_0000000")
     )
 
     return hf_model_name, pretrained_path, pt_checkpoint_exists
@@ -898,42 +815,6 @@ def handle_model_import(
     if pt_checkpoint_exists:
         print(f"Checkpoint already exists at {pretrained_path}. Skipping import.")
     else:
-        pretrained_run_config = os.path.join(
-            pretrained_path, "iter_0000000", "run_config.yaml"
-        )
-        pretrained_dcp_metadata = os.path.join(
-            pretrained_path, "iter_0000000", ".metadata"
-        )
-        pretrained_metadata = os.path.join(
-            pretrained_path, "iter_0000000", "metadata.json"
-        )
-        pretrained_local_train_state = os.path.join(
-            pretrained_path, "iter_0000000", "train_state.pt"
-        )
-        pretrained_global_train_state = os.path.join(
-            pretrained_path, "latest_train_state.pt"
-        )
-        pretrained_tracker = os.path.join(
-            pretrained_path, "latest_checkpointed_iteration.txt"
-        )
-        if os.path.exists(pretrained_path) and (
-            not os.path.exists(pretrained_run_config)
-            or not os.path.exists(pretrained_dcp_metadata)
-            or not os.path.exists(pretrained_metadata)
-            or not os.path.exists(pretrained_local_train_state)
-            or not os.path.exists(pretrained_global_train_state)
-            or not os.path.exists(pretrained_tracker)
-        ):
-            if torch.distributed.get_rank() == 0:
-                print(
-                    "Incomplete Megatron checkpoint cache detected at "
-                    f"{pretrained_path}; removing it before re-import."
-                )
-                shutil.rmtree(pretrained_path)
-            torch.distributed.barrier()
-
-        normalize_local_rank_for_single_visible_gpu()
-        pin_cuda_device_from_environment()
         hf_config_overrides = config.get("hf_config_overrides", {}) or {}
         import_model_from_hf_name(
             hf_model_name,

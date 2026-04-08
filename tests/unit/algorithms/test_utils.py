@@ -24,6 +24,7 @@ from nemo_rl.algorithms.utils import (
     get_tokenizer,
     maybe_pad_last_batch,
     print_performance_metrics,
+    summarize_spec_decode_token_acceptance,
 )
 from nemo_rl.data.chat_templates import COMMON_CHAT_TEMPLATES
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -624,3 +625,81 @@ def test_compute_spec_decode_token_acceptance_metrics_missing_accepted_counter()
     assert "token_acceptance_rate" not in metrics
     assert metrics["spec_decode_accepted_counter_found"] == 0.0
     assert metrics["spec_decode_proposed_counter_found"] == 1.0
+
+
+def test_summarize_spec_decode_token_acceptance_reports_counter_selection():
+    generation_logger_metrics = {
+        "spec_decode_accepted_tokens": {0: [10, 30]},
+        "spec_decode_proposed_tokens": {0: [20, 50]},
+        "spec_decode_accepted_counter_name": {0: "accepted_tokens"},
+        "spec_decode_proposed_counter_name": {0: "draft_total"},
+    }
+
+    metrics, lines = summarize_spec_decode_token_acceptance(generation_logger_metrics)
+
+    assert metrics["token_acceptance_rate"] == 0.5
+    assert lines == [
+        "  • Spec Decode Counter Selection: accepted=['accepted_tokens'], proposed=['draft_total']",
+        "  • Spec Decode Token Acceptance Rate: 0.5000 (20/40)",
+    ]
+
+
+def test_summarize_spec_decode_token_acceptance_reports_missing_accepted_counter():
+    generation_logger_metrics = {
+        "spec_decode_accepted_tokens": {},
+        "spec_decode_proposed_tokens": {0: [120, 170]},
+        "spec_decode_accepted_counter_name": {0: ""},
+        "spec_decode_proposed_counter_name": {0: "draft_total"},
+    }
+
+    metrics, lines = summarize_spec_decode_token_acceptance(generation_logger_metrics)
+
+    assert "token_acceptance_rate" not in metrics
+    assert lines == [
+        "  • Spec Decode Counter Selection: accepted=['<missing>'], proposed=['draft_total']",
+        "  • Spec Decode Token Acceptance Rate: N/A (accepted counter unavailable, proposed=50)",
+    ]
+
+
+def test_print_performance_metrics_reports_spec_decode_generation_breakdown(capsys):
+    master_config = _base_master_config(colocated=False)
+    master_config["policy"]["generation"]["vllm_cfg"] = {
+        "enable_vllm_metrics_logger": True,
+        "async_engine": True,
+        "vllm_metrics_logger_interval": 0.5,
+    }
+
+    timing_metrics = {
+        "policy_and_reference_logprobs": 1.0,
+        "policy_training": 2.0,
+        "total_step_time": 12.0,
+        "generation": 10.0,
+        "weight_sync": 1.0,
+    }
+    metrics = {
+        "total_num_tokens": 3200.0,
+        "generation_logger_metrics": {
+            "inflight_batch_sizes": {0: [1, 2], 1: [0, 2]},
+            "num_pending_samples": {0: [0, 0], 1: [1, 0]},
+            "spec_decode_verifier_time_seconds": {0: 1.0, 1: 3.0},
+            "spec_decode_draft_time_seconds": {0: 0.5, 1: 1.0},
+        },
+    }
+
+    perf = print_performance_metrics({}, metrics, timing_metrics, master_config)
+
+    assert math.isclose(perf["generation_breakdown_worker_idx"], 1.0, rel_tol=1e-6)
+    assert math.isclose(perf["generation_verifier_time"], 3.0, rel_tol=1e-6)
+    assert math.isclose(perf["generation_draft_time"], 1.0, rel_tol=1e-6)
+    assert math.isclose(perf["generation_unattributed_time"], 6.0, rel_tol=1e-6)
+    assert math.isclose(perf["generation_verifier_time_mean"], 2.0, rel_tol=1e-6)
+    assert math.isclose(perf["generation_draft_time_mean"], 0.75, rel_tol=1e-6)
+    assert math.isclose(timing_metrics["generation_verifier"], 3.0, rel_tol=1e-6)
+    assert math.isclose(timing_metrics["generation_draft"], 1.0, rel_tol=1e-6)
+    assert math.isclose(
+        timing_metrics["generation_unattributed"], 6.0, rel_tol=1e-6
+    )
+
+    out = capsys.readouterr().out
+    assert "Spec Decode Generation Breakdown" in out
+    assert "Critical Generation Worker: 1" in out

@@ -95,7 +95,7 @@ CKPT_KEEP_TOP_K="${{CKPT_KEEP_TOP_K:-6}}"
 
 TARGET_MODEL="{args.target_model}"
 EAGLE_MODEL="{args.eagle_model}"
-DATASET_NAME="${{DATASET_NAME:-{args.dataset_name}}}"
+DATASET_NAME="${{DATASET_NAME:-OpenMathInstruct-2}}"
 DATASET_SPLIT="${{DATASET_SPLIT:-{args.dataset_split}}}"
 BASE_CFG="{args.base_config}"
 
@@ -113,10 +113,10 @@ if [[ ! -x "$REPO_ROOT/.venv/bin/python" ]]; then
   (
     cd "$REPO_ROOT"
     uv sync --locked --extra vllm --extra fsdp --extra mcore --extra automodel
-  ) || {{
+  ) || {
     echo "ERROR: uv sync failed while creating $REPO_ROOT/.venv" | tee -a "$SCR/logs/eagle_tardrift_preflight.err"
     exit 7
-  }}
+  }
 fi
 
 export TMPDIR="$SCR/t"
@@ -219,7 +219,7 @@ PY
   set -e
   if [[ "$preflight_rc" -ne 0 ]]; then
     if [[ "$preflight_rc" -eq 124 ]]; then
-      echo "ERROR: POLICY_PY preflight timed out after ${{PRECHECK_TIMEOUT_SECONDS}}s." | tee -a "$SCR/logs/eagle_tardrift_preflight.err"
+      echo "ERROR: POLICY_PY preflight timed out after ${PRECHECK_TIMEOUT_SECONDS}s." | tee -a "$SCR/logs/eagle_tardrift_preflight.err"
       echo "Likely stuck importing nemo_automodel module_matcher / transformer-engine path." | tee -a "$SCR/logs/eagle_tardrift_preflight.err"
     else
       echo "ERROR: POLICY_PY preflight import check failed (torch/vLLM/DTensor/module_matcher), likely env mismatch." | tee -a "$SCR/logs/eagle_tardrift_preflight.err"
@@ -618,12 +618,6 @@ def parse_args() -> argparse.Namespace:
             "/home/scratch.shaunakj_other/Development/RL/examples/configs/recipes/llm/"
             "grpo-qwen3-32b-spec-decode-lowbatch-1n8g.yaml"
         ),
-    )
-    parser.add_argument(
-        "--dataset-name",
-        type=str,
-        default="OpenMathInstruct-2",
-        help="Dataset name passed to ++data.train/default.dataset_name.",
     )
     parser.add_argument(
         "--dataset-split",

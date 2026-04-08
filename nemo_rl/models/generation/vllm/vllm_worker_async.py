@@ -1342,7 +1342,7 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
 
         # Reset the prefix cache to ensure that prefix cache is not reused after weights are updated
         await self.llm.reset_prefix_cache()
-        await self.llm.sleep(level=self._get_sleep_level())
+        await self.llm.sleep(level=1)
 
         gc.collect()
         torch.cuda.empty_cache()
@@ -1365,8 +1365,6 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
             wake_up_args["tags"] = tags
 
         await self.llm.wake_up(**wake_up_args)
-        if self.cfg.get("vllm_kwargs", {}).get("kv_cache_dtype") == "turboquant":
-            await self.llm.collective_rpc("clear_turboquant_state", args=tuple())
 
     async def shutdown(self) -> bool:
         """Clean up vLLM resources."""
