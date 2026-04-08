@@ -208,7 +208,8 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
                     **compilation_config
                 )
 
-        patch_vllm_spec_decode_timing()
+        if self.cfg["vllm_cfg"].get("enable_vllm_metrics_logger", False):
+            patch_vllm_spec_decode_timing()
         self.llm_async_engine_args = AsyncEngineArgs(**llm_kwargs)
         self.stat_loggers = (
             [PrometheusStatLogger]
@@ -528,6 +529,17 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
         )
 
     async def post_init_async(self):
+        if self.cfg["vllm_cfg"].get("enable_vllm_metrics_logger", False):
+            assert self.llm is not None, (
+                "Attempting to enable spec decode timing with either an uninitialized vLLM or non-model-owner"
+            )
+            result_or_coro = await self.llm.collective_rpc(
+                "enable_spec_decode_step_timing_metrics",
+                args=tuple(),
+            )
+            if asyncio.iscoroutine(result_or_coro):
+                await result_or_coro
+
         self.vllm_device_ids = await self.report_device_id_async()
 
     async def report_dp_openai_server_base_url(self) -> Optional[str]:

@@ -9,6 +9,7 @@ import torch
 _SPEC_DECODE_TIMING_PATCH_LOCK = threading.Lock()
 _SPEC_DECODE_TIMING_PATCHED = False
 _SPEC_DECODE_TIMING_STATE_LOCK = threading.Lock()
+_SPEC_DECODE_TIMING_ENABLED = False
 _SPEC_DECODE_CUDA_EVENTS: dict[str, list[tuple[int | None, Any, Any]]] = {
     "verifier": [],
     "draft": [],
@@ -62,6 +63,23 @@ def clear_spec_decode_step_timing_metrics() -> None:
             _SPEC_DECODE_CPU_TOTALS[key] = 0.0
 
 
+def enable_spec_decode_step_timing_metrics() -> None:
+    global _SPEC_DECODE_TIMING_ENABLED
+    with _SPEC_DECODE_TIMING_STATE_LOCK:
+        _SPEC_DECODE_TIMING_ENABLED = True
+
+
+def disable_spec_decode_step_timing_metrics() -> None:
+    global _SPEC_DECODE_TIMING_ENABLED
+    with _SPEC_DECODE_TIMING_STATE_LOCK:
+        _SPEC_DECODE_TIMING_ENABLED = False
+
+
+def _is_spec_decode_step_timing_enabled() -> bool:
+    with _SPEC_DECODE_TIMING_STATE_LOCK:
+        return _SPEC_DECODE_TIMING_ENABLED
+
+
 def _snapshot_spec_decode_timing_bucket(bucket: str) -> float:
     with _SPEC_DECODE_TIMING_STATE_LOCK:
         events = list(_SPEC_DECODE_CUDA_EVENTS[bucket])
@@ -96,6 +114,9 @@ def _time_spec_decode_method(bucket: str):
     def decorator(fn):
         @functools.wraps(fn)
         def wrapped(self, *args, **kwargs):
+            if not _is_spec_decode_step_timing_enabled():
+                return fn(self, *args, **kwargs)
+
             spec_config = getattr(self, "speculative_config", None)
             if not _uses_model_based_spec_decode(spec_config):
                 return fn(self, *args, **kwargs)

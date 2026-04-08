@@ -44,6 +44,15 @@ class VllmInternalWorkerExtension:
 
         patch_vllm_spec_decode_timing()
 
+    def enable_spec_decode_step_timing_metrics(self) -> bool:
+        from nemo_rl.models.generation.vllm.spec_decode_timing import (
+            enable_spec_decode_step_timing_metrics,
+        )
+
+        self._maybe_patch_spec_decode_timing()
+        enable_spec_decode_step_timing_metrics()
+        return True
+
     def init_collective(
         self,
         rank_prefix: int,
@@ -68,11 +77,9 @@ class VllmInternalWorkerExtension:
         """Retrieve the UUID of the current CUDA device."""
         from nemo_rl.utils.nvml import get_device_uuid
 
-        self._maybe_patch_spec_decode_timing()
         return get_device_uuid(self.device.index)
 
     def get_spec_decode_step_timing_metrics(self) -> dict[str, float]:
-        self._maybe_patch_spec_decode_timing()
         from nemo_rl.models.generation.vllm.spec_decode_timing import (
             get_spec_decode_step_timing_metrics,
         )

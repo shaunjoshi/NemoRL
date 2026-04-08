@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
+import types
+
 import ray
 
 from nemo_rl.models.generation.vllm import VllmGeneration
+from nemo_rl.models.generation.vllm import spec_decode_timing
+from nemo_rl.models.generation.vllm.vllm_worker_async import VllmAsyncGenerationWorker
 
 
 class _FakeWorkerGroup:
@@ -97,3 +102,72 @@ def test_clear_vllm_logger_metrics_uses_async_method(monkeypatch):
         ("clear_vllm_logger_metrics_async", ("tensor_parallel", "pipeline_parallel"))
     ]
     assert ray_get_calls == [["clear-ref"]]
+
+
+def test_post_init_async_enables_internal_spec_decode_timing():
+    class _FakeAsyncLLM:
+        def __init__(self):
+            self.calls = []
+
+        async def collective_rpc(self, method_name: str, args):
+            self.calls.append((method_name, args))
+            if method_name == "report_device_id":
+                return ["uuid-0"]
+            return [True]
+
+    worker = VllmAsyncGenerationWorker.__new__(VllmAsyncGenerationWorker)
+    worker.cfg = {
+        "vllm_cfg": {
+            "async_engine": True,
+            "enable_vllm_metrics_logger": True,
+        }
+    }
+    worker.llm = _FakeAsyncLLM()
+
+    asyncio.run(worker.post_init_async())
+
+    assert worker.llm.calls == [
+        ("enable_spec_decode_step_timing_metrics", ()),
+        ("report_device_id", ()),
+    ]
+    assert worker.vllm_device_ids == ["uuid-0"]
+
+
+def test_spec_decode_timing_records_only_when_enabled(monkeypatch):
+    class _SpecConfig:
+        def uses_draft_model(self) -> bool:
+            return True
+
+    self_obj = types.SimpleNamespace(
+        speculative_config=_SpecConfig(),
+        device=types.SimpleNamespace(type="cpu"),
+    )
+
+    def inner(self):
+        return "ok"
+
+    wrapped = spec_decode_timing._time_spec_decode_method("verifier")(inner)
+
+    spec_decode_timing.disable_spec_decode_step_timing_metrics()
+    spec_decode_timing.clear_spec_decode_step_timing_metrics()
+    assert wrapped(self_obj) == "ok"
+    assert spec_decode_timing.get_spec_decode_step_timing_metrics() == {
+        "spec_decode_verifier_time_seconds": 0.0,
+        "spec_decode_draft_time_seconds": 0.0,
+    }
+
+    perf_counter_values = iter([10.0, 10.25])
+    monkeypatch.setattr(
+        spec_decode_timing.time,
+        "perf_counter",
+        lambda: next(perf_counter_values),
+    )
+    spec_decode_timing.enable_spec_decode_step_timing_metrics()
+    try:
+        assert wrapped(self_obj) == "ok"
+        metrics = spec_decode_timing.get_spec_decode_step_timing_metrics()
+        assert metrics["spec_decode_verifier_time_seconds"] == 0.25
+        assert metrics["spec_decode_draft_time_seconds"] == 0.0
+    finally:
+        spec_decode_timing.disable_spec_decode_step_timing_metrics()
+        spec_decode_timing.clear_spec_decode_step_timing_metrics()

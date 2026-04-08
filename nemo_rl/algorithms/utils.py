@@ -742,7 +742,7 @@ def print_performance_metrics(
 
     def summarize_generation_time_breakdown(
         generation_logger_metrics: dict[str, Any],
-        generation_time: float,
+        generation_window_time: float,
     ) -> dict[str, float] | None:
         verifier_by_worker = generation_logger_metrics.get(
             "spec_decode_verifier_time_seconds"
@@ -768,7 +768,9 @@ def print_performance_metrics(
         if verifier_time <= 0.0 and draft_time <= 0.0:
             return None
 
-        unattributed_time = max(generation_time - verifier_time - draft_time, 0.0)
+        unattributed_time = max(
+            generation_window_time - verifier_time - draft_time, 0.0
+        )
         worker_count = float(len(worker_indices))
         verifier_mean = (
             sum(float(verifier_by_worker.get(worker_idx, 0.0)) for worker_idx in worker_indices)
@@ -784,14 +786,15 @@ def print_performance_metrics(
             "generation_verifier_time": verifier_time,
             "generation_draft_time": draft_time,
             "generation_unattributed_time": unattributed_time,
-            "generation_verifier_ratio": verifier_time / generation_time
-            if generation_time > 0
+            "generation_verifier_ratio": verifier_time / generation_window_time
+            if generation_window_time > 0
             else 0.0,
-            "generation_draft_ratio": draft_time / generation_time
-            if generation_time > 0
+            "generation_draft_ratio": draft_time / generation_window_time
+            if generation_window_time > 0
             else 0.0,
-            "generation_unattributed_ratio": unattributed_time / generation_time
-            if generation_time > 0
+            "generation_unattributed_ratio": unattributed_time
+            / generation_window_time
+            if generation_window_time > 0
             else 0.0,
             "generation_verifier_time_mean": verifier_mean,
             "generation_draft_time_mean": draft_mean,
@@ -811,6 +814,8 @@ def print_performance_metrics(
     )
     if "generation" in timing_metrics:  # Sync GRPO
         generation_time = timing_metrics["generation"]
+        generation_breakdown_window_time = timing_metrics["generation"]
+        generation_breakdown_label = "generation"
     else:  # Async GRPO
         # If the training time is greater than the generation time, we include the idle time caused by training as part of the generation time.
         # if training time > generation time, generation time = training time
@@ -820,9 +825,13 @@ def print_performance_metrics(
             + timing_metrics["policy_and_reference_logprobs"]
             + timing_metrics["policy_training"]
         )
+        # Spec decode runs only during the exposed generation window, not during
+        # the overlapped training/logprob portion that is folded into generation_time.
+        generation_breakdown_window_time = timing_metrics["exposed_generation"]
+        generation_breakdown_label = "exposed generation"
 
     generation_breakdown = summarize_generation_time_breakdown(
-        generation_logger_metrics, generation_time
+        generation_logger_metrics, generation_breakdown_window_time
     )
     if generation_breakdown is not None:
         timing_metrics["generation_verifier"] = generation_breakdown[
@@ -842,17 +851,17 @@ def print_performance_metrics(
         print(
             "    - Verifier: "
             f"{generation_breakdown['generation_verifier_time']:.2f}s "
-            f"({100 * generation_breakdown['generation_verifier_ratio']:.1f}% of generation)"
+            f"({100 * generation_breakdown['generation_verifier_ratio']:.1f}% of {generation_breakdown_label})"
         )
         print(
             "    - Draft: "
             f"{generation_breakdown['generation_draft_time']:.2f}s "
-            f"({100 * generation_breakdown['generation_draft_ratio']:.1f}% of generation)"
+            f"({100 * generation_breakdown['generation_draft_ratio']:.1f}% of {generation_breakdown_label})"
         )
         print(
             "    - Unattributed: "
             f"{generation_breakdown['generation_unattributed_time']:.2f}s "
-            f"({100 * generation_breakdown['generation_unattributed_ratio']:.1f}% of generation)"
+            f"({100 * generation_breakdown['generation_unattributed_ratio']:.1f}% of {generation_breakdown_label})"
         )
         performance_metrics.update(generation_breakdown)
 

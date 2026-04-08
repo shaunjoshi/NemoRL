@@ -703,3 +703,43 @@ def test_print_performance_metrics_reports_spec_decode_generation_breakdown(caps
     out = capsys.readouterr().out
     assert "Spec Decode Generation Breakdown" in out
     assert "Critical Generation Worker: 1" in out
+
+
+def test_print_performance_metrics_async_breakdown_uses_exposed_generation(capsys):
+    master_config = _base_master_config(colocated=False)
+    master_config["policy"]["generation"]["vllm_cfg"] = {
+        "enable_vllm_metrics_logger": True,
+        "async_engine": True,
+        "vllm_metrics_logger_interval": 0.5,
+    }
+
+    timing_metrics = {
+        "policy_and_reference_logprobs": 1.0,
+        "policy_training": 2.0,
+        "total_step_time": 12.0,
+        "exposed_generation": 4.0,
+        "weight_sync": 1.0,
+    }
+    metrics = {
+        "total_num_tokens": 3200.0,
+        "generation_logger_metrics": {
+            "inflight_batch_sizes": {0: [1, 2], 1: [0, 2]},
+            "num_pending_samples": {0: [0, 0], 1: [1, 0]},
+            "spec_decode_verifier_time_seconds": {0: 1.0, 1: 3.0},
+            "spec_decode_draft_time_seconds": {0: 0.5, 1: 1.0},
+        },
+    }
+
+    perf = print_performance_metrics({}, metrics, timing_metrics, master_config)
+
+    assert math.isclose(perf["generation_breakdown_worker_idx"], 1.0, rel_tol=1e-6)
+    assert math.isclose(perf["generation_verifier_ratio"], 0.75, rel_tol=1e-6)
+    assert math.isclose(perf["generation_draft_ratio"], 0.25, rel_tol=1e-6)
+    assert math.isclose(perf["generation_unattributed_time"], 0.0, rel_tol=1e-6)
+    assert math.isclose(
+        timing_metrics["generation_unattributed"], 0.0, rel_tol=1e-6
+    )
+
+    out = capsys.readouterr().out
+    assert "75.0% of exposed generation" in out
+    assert "25.0% of exposed generation" in out
